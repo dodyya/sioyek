@@ -10,7 +10,7 @@ make -j6
 make -f "$src/tests/regression.mk" check-book
 files=sioyek.app/Contents/Resources
 mkdir -p "$files"
-cp -R "$src"/pdf_viewer/{shaders,prefs.config,keys.config,prefs_user.config,keys_user.config,Book.icns} "$src/tutorial.pdf" "$files/"
+cp -R "$src"/pdf_viewer/{shaders,prefs.config,keys.config,prefs_user.config,keys_user.config,icon2.ico,Book.icns} "$src/tutorial.pdf" "$files/"
 plutil -replace CFBundleIconFile -string Book.icns sioyek.app/Contents/Info.plist
 plutil -replace LSEnvironment -json '{"PATH":"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}' sioyek.app/Contents/Info.plist
 macdeployqt sioyek.app -no-codesign
