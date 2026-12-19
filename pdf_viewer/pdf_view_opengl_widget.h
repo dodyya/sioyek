@@ -11,8 +11,7 @@
 
 //#include <qopenglfunctions_3_1.h>
 #include <qopenglwidget.h>
-#include <QTimer>
-#include <QElapsedTimer>
+#include "zoom_state.h"
 #include <qopenglextrafunctions.h>
 #include <qopenglfunctions.h>
 #include <qopengl.h>
@@ -114,11 +113,7 @@ private:
     static OpenGLSharedResources shared_gl_objects;
 
     // Each view settles independently, including helper windows.
-    QTimer zoom_settle;
-    bool waiting_for_exact = false;
-    QElapsedTimer zoom_refresh;
-    Document* zoom_document = nullptr;
-    float last_view_zoom = 0;
+    ZoomState zoom_state{[this] { update(); }};
     bool is_opengl_initialized = false;
     GLuint vertex_array_object;
     DocumentView* document_view = nullptr;
