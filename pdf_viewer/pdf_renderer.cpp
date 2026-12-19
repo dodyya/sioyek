@@ -381,8 +381,8 @@ void PdfRenderer::run_search(int thread_index)
             int page_end = num_pages_in_document - 1;
 
             if (req.range) {
-                page_begin = req.range.value().first - 1;
-                page_end = req.range.value().second - 1;
+                page_begin = req.range.value().first;
+                page_end = req.range.value().second;
             }
             // make sure page range is valid {
             if (page_begin < 0) page_begin = 0;

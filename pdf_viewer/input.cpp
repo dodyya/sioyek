@@ -2066,7 +2066,7 @@ public:
         std::optional<std::pair<int, int>> chapter_range = widget->main_document_view->get_current_page_range();
         if (chapter_range) {
             std::stringstream search_range_string;
-            search_range_string << "<" << chapter_range.value().first << "," << chapter_range.value().second << ">";
+            search_range_string << "<" << chapter_range.value().first + 1 << "," << chapter_range.value().second + 1 << ">";
             widget->text_command_line_edit->setText(search_range_string.str().c_str() + widget->text_command_line_edit->text());
         }
 

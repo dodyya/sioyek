@@ -392,20 +392,19 @@ std::wstring reverse_wstring(const std::wstring& inp) {
 
 bool parse_search_command(const std::wstring& search_command, int* out_begin, int* out_end, std::wstring* search_text) {
     std::wstringstream ss(search_command);
-    if (search_command[0] == '<') {
-        wchar_t dummy;
-        ss >> dummy;
-        ss >> *out_begin;
-        ss >> dummy;
-        ss >> *out_end;
-        ss >> dummy;
-        std::getline(ss, *search_text);
+    wchar_t open, comma, close;
+    int first, last;
+    if (!search_command.empty() && search_command.front() == L'<' &&
+        (ss >> open >> first >> comma >> last >> close) && comma == L',' && close == L'>' &&
+        first > 0 && last > 0) {
+        // Page ranges are one-based in the command line and zero-based internally.
+        *out_begin = first - 1;
+        *out_end = last - 1;
+        *search_text = search_command.substr(static_cast<size_t>(ss.tellg()));
         return true;
     }
-    else {
-        *search_text = ss.str();
-        return false;
-    }
+    *search_text = search_command;
+    return false;
 }
 
 float dist_squared(fz_point p1, fz_point p2) {
@@ -3928,169 +3927,70 @@ std::function<wchar_t(const wchar_t&)> get_hash(SearchCaseSensitivity cs, const 
     return case_sensitive_hash;
 }
 
-std::vector<SearchResult> search_text_with_index(const std::wstring& super_fast_search_index,
-    const std::vector<int>& page_begin_indices,
-    const std::wstring& query,
-    SearchCaseSensitivity case_sensitive,
-    int begin_page,
-    int min_page,
-    int max_page) {
-
-    std::vector<SearchResult> output;
-    std::vector<SearchResult> before_results;
-
-    if (min_page < 0) {
-        min_page = 0;
-    }
-
-    if (max_page > page_begin_indices.size() - 1) {
-        max_page = page_begin_indices.size() - 1;
-    }
-
-    int begin_index = page_begin_indices[min_page];
-    int end_index = max_page == page_begin_indices.size()-1? super_fast_search_index.size() : page_begin_indices[max_page+1];
-    bool is_before = true;
-
-    auto pred = get_pred(case_sensitive, query);
-    auto hash = get_hash(case_sensitive, query);
-#ifdef SIOYEK_ANDROID
-    // for some reason at the time of this commit std::boyer_moore_searcher doesn't
-    // compile on android even though we are using c++17
-    auto searcher = std::default_searcher(query.begin(), query.end(), pred);
-#else
-    auto searcher = std::boyer_moore_searcher(query.begin(), query.end(), hash, pred);
-#endif
-    auto it = std::search(
-        super_fast_search_index.begin() + begin_index,
-        super_fast_search_index.begin() + end_index,
-        searcher);
-
-    int match_page = min_page;
-
-    for (; it != super_fast_search_index.end(); it = std::search(it + 1, super_fast_search_index.end(), searcher)) {
-        int start_index = it - super_fast_search_index.begin();
-        //std::deque<fz_rect> match_rects;
-        //std::vector<fz_rect> compressed_match_rects;
-
-        while ((match_page < page_begin_indices.size() - 1) && page_begin_indices[match_page + 1] <= start_index) match_page++;
-
-        if (match_page >= begin_page) {
-            is_before = false;
+// Match each page independently. A result has only one page and two local offsets.
+template<typename Match>
+static std::vector<SearchResult> search_pages(const std::wstring& text, const std::vector<int>& starts,
+    int start, int first, int last, Match match) {
+    std::vector<SearchResult> results;
+    first = std::max(0, first);
+    last = std::min(last, static_cast<int>(starts.size()) - 1);
+    if (first > last) return results;
+    if (start < first || start > last) start = first;
+    int page = start;
+    do {
+        const size_t begin = starts[page];
+        const size_t end = page + 1 < starts.size() ? starts[page + 1] : text.size();
+        if (begin < end && end <= text.size()) {
+            match(text.cbegin() + begin, text.cbegin() + end, [&](int offset, int length) {
+                if (length == 0) return;
+                SearchResult result;
+                result.page = page;
+                result.begin_index_in_page = offset;
+                result.end_index_in_page = offset + length;
+                results.push_back(std::move(result));
+            });
         }
-
-        int end_index = start_index + query.size();
-
-        SearchResult res;
-        res.page = match_page;
-        res.begin_index_in_page = start_index - page_begin_indices[match_page];
-        res.end_index_in_page = end_index - page_begin_indices[match_page];
-
-        if (!((match_page < min_page) || (match_page > max_page))) {
-            if (is_before) {
-                before_results.push_back(res);
-            }
-            else {
-                output.push_back(res);
-            }
-        }
-    }
-
-    output.insert(output.end(), before_results.begin(), before_results.end());
-    return output;
-
+        page = page == last ? first : page + 1;
+    } while (page != start);
+    return results;
 }
 
+std::vector<SearchResult> search_text_with_index(const std::wstring& text,
+    const std::vector<int>& starts, const std::wstring& query, SearchCaseSensitivity sensitivity,
+    int start, int first, int last) {
+    if (query.empty()) return {};
+    auto pred = get_pred(sensitivity, query);
+#ifdef SIOYEK_ANDROID
+    auto searcher = std::default_searcher(query.begin(), query.end(), pred);
+#else
+    auto searcher = std::boyer_moore_searcher(query.begin(), query.end(), get_hash(sensitivity, query), pred);
+#endif
+    return search_pages(text, starts, start, first, last, [&](auto begin, auto end, auto add) {
+        for (auto it = std::search(begin, end, searcher); it != end; it = std::search(it + 1, end, searcher)) {
+            add(it - begin, query.size());
+        }
+    });
+}
 
-std::vector<SearchResult> search_regex_with_index(const std::wstring& super_fast_search_index,
-    const std::vector<int>& page_begin_indices,
-    std::wstring query,
-    SearchCaseSensitivity case_sensitive,
-    int begin_page,
-    int min_page,
-    int max_page)
-{
-
-    std::vector<SearchResult> output;
-
-    std::wregex regex;
-    if (min_page < 0) min_page = 0;
-    if (max_page > page_begin_indices.size() - 1) max_page = page_begin_indices.size() - 1;
-
+std::vector<SearchResult> search_regex_with_index(const std::wstring& text,
+    const std::vector<int>& starts, std::wstring query, SearchCaseSensitivity sensitivity,
+    int start, int first, int last) {
+    if (query.empty()) return {};
     try {
-        if (case_sensitive != SearchCaseSensitivity::CaseSensitive) {
-            regex = std::wregex(query, std::regex_constants::icase);
+        auto flags = std::regex_constants::ECMAScript;
+        if (sensitivity == SearchCaseSensitivity::CaseInsensitive ||
+            (sensitivity == SearchCaseSensitivity::SmartCase && QString::fromStdWString(query).isLower())) {
+            flags |= std::regex_constants::icase;
         }
-        else {
-            regex = std::wregex(query);
-        }
-    }
-    catch (const std::regex_error&) {
-        return output;
-    }
-
-
-    std::vector<SearchResult> before_results;
-    bool is_before = true;
-
-    int offset = page_begin_indices[min_page];
-
-    std::wstring::const_iterator search_start(super_fast_search_index.begin() + offset);
-
-    std::wsmatch match;
-    int empty_tolerance = 1000;
-
-
-    int match_page = min_page;
-
-    while (std::regex_search(search_start, super_fast_search_index.cend(), match, regex)) {
-        std::deque<fz_rect> match_rects;
-        std::vector<fz_rect> compressed_match_rects;
-
-        //int match_page = super_fast_search_index_pages[offset + match.position()];
-
-        if (match_page >= begin_page) {
-            is_before = false;
-        }
-
-        if (match_page > max_page) {
-            break;
-        }
-
-        int start_index = offset + match.position();
-        int end_index = offset + match.position() + match.length();
-
-        while ((match_page < page_begin_indices.size() - 1) && page_begin_indices[match_page + 1] < start_index) {
-            match_page++;
-        }
-
-        if (start_index < end_index) {
-            SearchResult res;
-            res.page = match_page;
-            res.begin_index_in_page = start_index - page_begin_indices[match_page];
-            res.end_index_in_page = end_index - page_begin_indices[match_page];
-
-            if (!((match_page < min_page) || (match_page > max_page))) {
-                if (is_before) {
-                    before_results.push_back(res);
-                }
-                else {
-                    output.push_back(res);
-                }
+        const std::wregex regex(query, flags);
+        return search_pages(text, starts, start, first, last, [&](auto begin, auto end, auto add) {
+            for (std::wsregex_iterator it(begin, end, regex), done; it != done; ++it) {
+                add(it->position(), it->length());
             }
-        }
-        else {
-            empty_tolerance--;
-            if (empty_tolerance == 0) {
-                break;
-            }
-        }
-
-        offset = end_index;
-        search_start = match.suffix().first;
+        });
+    } catch (const std::regex_error&) {
+        return {};
     }
-    output.insert(output.end(), before_results.begin(), before_results.end());
-    return output;
-
 }
 
 std::vector<std::wstring> get_path_unique_prefix(const std::vector<std::wstring>& paths) {
