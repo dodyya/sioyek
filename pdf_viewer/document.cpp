@@ -170,7 +170,8 @@ void Document::load_document_metadata_from_db() {
         should_reload_annotations = false;
     }
     else {
-        auto checksum_thread = std::thread([&]() {
+        if (checksum_thread.joinable()) checksum_thread.join();
+        checksum_thread = std::thread([this]() {
             std::string checksum = get_checksum();
             if ((checksummer->num_docs_with_checksum(checksum) > 1) || annotations_file_exists()) {
                 if (marks.size() == 0 && bookmarks.size() == 0 && highlights.size() == 0 && portals.size() == 0) {
@@ -185,8 +186,7 @@ void Document::load_document_metadata_from_db() {
             }
             db_manager->insert_document_hash(get_path(), checksum);
             });
-        checksum_thread.detach();
-        //checksum_thread.join();
+
     }
 }
 
@@ -696,6 +696,7 @@ float Document::get_page_height(int page_index) {
 }
 
 float Document::get_page_width(int page_index) {
+    std::lock_guard guard(page_dims_mutex);
     if ((page_index >= 0) && (page_index < page_widths.size())) {
         return page_widths[page_index];
     }
@@ -705,6 +706,7 @@ float Document::get_page_width(int page_index) {
 }
 
 float Document::get_page_width_median() {
+    std::lock_guard guard(page_dims_mutex);
     if (page_widths.size() == 0) {
         return 500.0f;
     }
@@ -771,10 +773,10 @@ float Document::get_page_size_smart(bool width, int page_index, float* left_rati
 
     float standard_size;
     if (width) {
-        standard_size = page_widths[page_index];
+        standard_size = get_page_width(page_index);
     }
     else {
-        standard_size = page_heights[page_index];
+        standard_size = get_page_height(page_index);
     }
 
     float ratio = static_cast<float>(end_index - start_index) / histogram.size();
@@ -971,12 +973,20 @@ unsigned int Document::get_milies_since_last_edit_time() {
     return last_modified_time.msecsTo(now);
 }
 
-Document::~Document() {
-    if (document_indexing_thread.has_value()) {
-        stop_indexing();
-        document_indexing_thread.value().join();
+void Document::join_background_tasks() {
+    stop_dimensions = true;
+    stop_indexing();
+    if (page_dimensions_thread.joinable()) page_dimensions_thread.join();
+    if (document_indexing_thread) {
+        document_indexing_thread->join();
+        document_indexing_thread.reset();
     }
+    if (drawing_load_thread.joinable()) drawing_load_thread.join();
+    if (checksum_thread.joinable()) checksum_thread.join();
+}
 
+Document::~Document() {
+    join_background_tasks();
     if (doc != nullptr) {
         fz_try(context) {
 
@@ -1001,15 +1011,15 @@ Document::~Document() {
 }
 void Document::reload(std::string password) {
 
-    fz_drop_document(context, doc);
     clear_document_caches();
+    fz_drop_document(context, doc);
 
     doc = nullptr;
 
     open(invalid_flag_pointer, false, password);
 }
 
-bool Document::open(bool* invalid_flag, bool force_load_dimensions, std::string password, bool temp) {
+bool Document::open(std::shared_ptr<std::atomic_bool> invalid_flag, bool force_load_dimensions, std::string password, bool temp) {
     load_extras();
 
     last_update_time = QDateTime::currentDateTime();
@@ -1070,36 +1080,32 @@ void Document::get_visible_pages(float doc_y_range_begin, float doc_y_range_end,
 }
 
 void Document::load_page_dimensions(bool force_load_now) {
-    page_heights.clear();
-    accum_page_heights.clear();
-    page_widths.clear();
-    page_labels.clear();
-
+    stop_dimensions = false;
     int n = num_pages();
-    float acc_height = 0.0f;
-    // initially assume all pages have the same dimensions, correct these heights
-    // when the background thread is done
+    // Publish the sample dimensions as a single consistent snapshot.
+    fz_page* sample = nullptr;
+    fz_var(sample);
+    fz_rect bounds = fz_empty_rect;
     if (n > 0) {
         fz_try(context) {
-            fz_page* page = fz_load_page(context, doc, n / 2);
-            PagelessDocumentRect bounds = fz_bound_page(context, page);
-            fz_drop_page(context, page);
-            int height = bounds.y1 - bounds.y0;
-            int width = bounds.x1 - bounds.x0;
-
-            for (int i = 0; i < n; i++) {
-                page_heights.push_back(height);
-                accum_page_heights.push_back(acc_height);
-                page_widths.push_back(width);
-                acc_height += height;
-            }
+            sample = fz_load_page(context, doc, n / 2);
+            bounds = fz_bound_page(context, sample);
         }
-        fz_catch(context) {
-            std::wcout << L"Error: could not load sample page dimensions\n";
-        }
+        fz_always(context) { fz_drop_page(context, sample); }
+        fz_catch(context) { bounds = fz_make_rect(0, 0, 612, 792); }
+    }
+    {
+        std::lock_guard lock(page_dims_mutex);
+        const float height = bounds.y1 - bounds.y0;
+        page_heights.assign(std::max(0, n), height);
+        page_widths.assign(page_heights.size(), bounds.x1 - bounds.x0);
+        accum_page_heights.resize(page_heights.size());
+        for (int i = 0; i < n; ++i) accum_page_heights[i] = i * height;
+        page_labels.clear();
+        dimensions_swapped = false;
     }
 
-    auto load_page_dimensions_function = [this, n, force_load_now]() {
+    auto load_page_dimensions_function = [this, n]() {
         std::vector<float> accum_page_heights_;
         std::vector<float> page_heights_;
         std::vector<float> page_widths_;
@@ -1109,15 +1115,18 @@ void Document::load_page_dimensions(bool force_load_now) {
 
         // clone the main context for use in the background thread
         fz_context* context_ = fz_clone_context(context);
+        fz_document* doc_ = nullptr;
+        fz_page* page = nullptr;
+        fz_var(doc_);
+        fz_var(page);
         fz_try(context_) {
-            //			fz_document* doc_ = fz_open_document(context_, utf8_encode(file_name).c_str());
-            fz_document* doc_ = open_document_with_file_name(context_, file_name);
-            //fz_layout_document(context_, doc, 600, 800, 20);
+            doc_ = open_document_with_file_name(context_, file_name);
+            if (document_needs_password) fz_authenticate_password(context_, doc_, correct_password.c_str());
             load_document_metadata_from_db();
 
             float acc_height_ = 0.0f;
-            for (int i = 0; i < n; i++) {
-                fz_page* page = fz_load_page(context_, doc_, i);
+            for (int i = 0; i < n && !stop_dimensions; i++) {
+                page = fz_load_page(context_, doc_, i);
                 fz_page_label(context_, page, label_buffer, N);
                 page_labels_.push_back(utf8_decode(label_buffer));
                 if (page_labels_.back().size() == 0) {
@@ -1134,25 +1143,35 @@ void Document::load_page_dimensions(bool force_load_now) {
                 acc_height_ += page_height;
 
                 fz_drop_page(context_, page);
+                page = nullptr;
             }
 
 
-            page_dims_mutex.lock();
-
-            page_heights = std::move(page_heights_);
-            accum_page_heights = std::move(accum_page_heights_);
-            page_widths = std::move(page_widths_);
-            page_labels = std::move(page_labels_);
-
-            if (invalid_flag_pointer) {
-                *invalid_flag_pointer = true;
+            if (!stop_dimensions) {
+                {
+                    std::lock_guard lock(page_dims_mutex);
+                    if (dimensions_swapped) {
+                        page_widths_.swap(page_heights_);
+                        float y = 0;
+                        for (int i = 0; i < n; ++i) {
+                            accum_page_heights_[i] = y;
+                            y += page_heights_[i];
+                        }
+                    }
+                    page_heights = std::move(page_heights_);
+                    accum_page_heights = std::move(accum_page_heights_);
+                    page_widths = std::move(page_widths_);
+                    page_labels = std::move(page_labels_);
+                }
+                if (invalid_flag_pointer) *invalid_flag_pointer = true;
+                fill_highlight_rects(context_, doc_);
+                auto name = detect_paper_name(context_, doc_);
+                std::lock_guard lock(page_dims_mutex);
+                detected_paper_name = std::move(name);
             }
-            page_dims_mutex.unlock();
-
-            fill_highlight_rects(context_, doc_);
-            detected_paper_name = detect_paper_name(context_, doc_);
-            //db_manager->set_actual_document_name(get_checksum(), detected_paper_name);
-
+        }
+        fz_always(context_) {
+            fz_drop_page(context_, page);
             fz_drop_document(context_, doc_);
         }
         fz_catch(context_) {
@@ -1172,8 +1191,7 @@ void Document::load_page_dimensions(bool force_load_now) {
         load_page_dimensions_function();
     }
     else {
-        auto background_page_dimensions_loading_thread = std::thread(load_page_dimensions_function);
-        background_page_dimensions_loading_thread.detach();
+        page_dimensions_thread = std::thread(load_page_dimensions_function);
     }
     load_drawings_async();
 }
@@ -1349,7 +1367,12 @@ DocumentPos Document::absolute_to_page_pos_uncentered(AbsoluteDocumentPos absolu
 QStandardItemModel* Document::get_toc_model() {
     if (!cached_toc_model) {
         if (USE_PAGE_LABELS_IN_TABLE_OF_CONTENTS){
-            cached_toc_model = get_model_from_toc(get_toc(), page_labels);
+            std::vector<std::wstring> labels;
+            {
+                std::lock_guard lock(page_dims_mutex);
+                labels = page_labels;
+            }
+            cached_toc_model = get_model_from_toc(get_toc(), labels);
         }
         else{
             cached_toc_model = get_model_from_toc(get_toc(), {});
@@ -1377,7 +1400,7 @@ int Document::get_offset_page_number(float y_offset) {
     return (it - accum_page_heights.begin());
 }
 
-void Document::index_document(bool* invalid_flag) {
+void Document::index_document(std::shared_ptr<std::atomic_bool> invalid_flag) {
     int n = num_pages();
 
     if (this->document_indexing_thread.has_value()) {
@@ -2703,6 +2726,8 @@ std::vector<PagelessDocumentRect> Document::get_page_flat_words(int page) {
 }
 
 void Document::rotate() {
+    std::lock_guard lock(page_dims_mutex);
+    dimensions_swapped = !dimensions_swapped;
     std::swap(page_heights, page_widths);
     float acc_height = 0;
     for (size_t i = 0; i < page_heights.size(); i++) {
@@ -2975,6 +3000,7 @@ int Document::add_stext_page_to_created_toc(fz_stext_page* stext_page,
 }
 
 float Document::document_to_absolute_y(int page, float doc_y) {
+    std::lock_guard guard(page_dims_mutex);
     if ((page < accum_page_heights.size()) && (page >= 0)) {
         return doc_y + accum_page_heights[page];
     }
@@ -2982,10 +3008,11 @@ float Document::document_to_absolute_y(int page, float doc_y) {
 }
 
 AbsoluteDocumentPos Document::document_to_absolute_pos(DocumentPos doc_pos) {
-    float absolute_y = document_to_absolute_y(doc_pos.page, doc_pos.y);
-    AbsoluteDocumentPos res = { doc_pos.x, absolute_y };
-    if (doc_pos.page < page_widths.size()) {
+    std::lock_guard lock(page_dims_mutex);
+    AbsoluteDocumentPos res = { doc_pos.x, 0 };
+    if (doc_pos.page >= 0 && doc_pos.page < page_widths.size()) {
         res.x -= page_widths[doc_pos.page] / 2;
+        res.y = doc_pos.y + accum_page_heights[doc_pos.page];
     }
     return res;
 }
@@ -3114,8 +3141,9 @@ const std::vector<AbsoluteRect>& Document::get_page_lines(
             std::vector<AbsoluteRect> line_rects;
             for (size_t i = 0; i < line_locations_begins.size(); i++) {
                 AbsoluteRect line_rect;
-                line_rect.x0 = 0 - page_widths[page] / 2;
-                line_rect.x1 = static_cast<float>(pixmap->w) / SMALL_PIXMAP_SCALE - page_widths[page] / 2;
+                const float half_width = get_page_width(page) / 2;
+                line_rect.x0 = -half_width;
+                line_rect.x1 = static_cast<float>(pixmap->w) / SMALL_PIXMAP_SCALE - half_width;
                 line_rect.y0 = document_to_absolute_y(page, static_cast<float>(line_locations_begins[i]) / SMALL_PIXMAP_SCALE);
                 line_rect.y1 = document_to_absolute_y(page, static_cast<float>(line_locations[i]) / SMALL_PIXMAP_SCALE);
                 line_rects.push_back(line_rect);
@@ -3184,6 +3212,7 @@ float Document::max_y_offset() {
 }
 
 std::wstring Document::get_page_label(int page_index) {
+    std::lock_guard guard(page_dims_mutex);
     if (page_index >= 0 && page_index < page_labels.size()) {
         return page_labels[page_index];
     }
@@ -3193,6 +3222,7 @@ std::wstring Document::get_page_label(int page_index) {
 }
 
 int Document::get_page_number_with_label(std::wstring page_label) {
+    std::lock_guard guard(page_dims_mutex);
     if (page_labels.size() > 0) {
         for (int i = 0; i < page_labels.size(); i++) {
             if (page_labels[i] == page_label) {
@@ -3215,6 +3245,8 @@ bool Document::is_reflowable() {
 }
 
 void Document::clear_document_caches() {
+    join_background_tasks();
+    are_highlights_loaded = false;
     cached_num_pages = {};
     cached_fastread_highlights.clear();
     cached_line_texts.clear();
@@ -3249,12 +3281,12 @@ void Document::clear_document_caches() {
 }
 
 
-void Document::load_document_caches(bool* invalid_flag, bool force_now) {
+void Document::load_document_caches(std::shared_ptr<std::atomic_bool> invalid_flag, bool force_now) {
 
+    invalid_flag_pointer = invalid_flag;
     load_page_dimensions(force_now);
     create_toc_tree(top_level_toc_nodes);
     get_flat_toc(top_level_toc_nodes, flat_toc_names, flat_toc_pages);
-    invalid_flag_pointer = invalid_flag;
 
     // we don't need to index figures in helper documents
     index_document(invalid_flag);
@@ -3288,8 +3320,7 @@ int Document::reflow(int page) {
 
     fz_layout_document(context, doc, EPUB_WIDTH, EPUB_HEIGHT, EPUB_FONT_SIZE);
 
-    bool flag = false;
-    load_document_caches(&flag, false);
+    load_document_caches(invalid_flag_pointer, false);
 
     fz_location loc = fz_lookup_bookmark(context, doc, last_position_bookmark);
     int new_page = fz_page_number_from_location(context, doc, loc);
@@ -3326,8 +3357,13 @@ std::vector<std::wstring> Document::get_page_bib_candidates(int page_number, std
 
     std::vector<PagelessDocumentRect> char_rects;
 
-    float page_width = page_widths[page_number];
-    float page_height = page_heights[page_number];
+    float page_width, page_height;
+    {
+        std::lock_guard lock(page_dims_mutex);
+        if (page_number < 0 || page_number >= page_widths.size()) return {};
+        page_width = page_widths[page_number];
+        page_height = page_heights[page_number];
+    }
 
     std::vector<int> dot_indices;
     std::vector<int> end_indices;
@@ -3642,12 +3678,8 @@ std::wstring Document::get_annotations_file_path() {
 
 
 void Document::load_drawings_async() {
-    drawings_mutex.lock();
-    auto drawing_load_thread = std::thread([&]() {
-        load_drawings();
-        });
-    drawing_load_thread.detach();
-    drawings_mutex.unlock();
+    if (drawing_load_thread.joinable()) drawing_load_thread.join();
+    drawing_load_thread = std::thread([this]() { load_drawings(); });
 }
 
 //void Document::persist_drawings_async() {
@@ -4440,7 +4472,8 @@ std::wstring Document::detect_paper_name() {
 
 std::wstring Document::detect_paper_name(fz_context* context, fz_document* doc) {
 
-    if (detected_paper_name.size() > 0) return detected_paper_name;
+    auto cached_name = get_detected_paper_name_if_exists();
+    if (!cached_name.empty()) return cached_name;
 
     fz_stext_page* stext_page = get_stext_with_page_number(context, 0, doc);
     if (stext_page) {
@@ -4694,6 +4727,7 @@ std::optional<QVariant> Document::get_extra(QString name) {
 }
 
 std::wstring Document::get_detected_paper_name_if_exists() {
+    std::lock_guard guard(page_dims_mutex);
     return detected_paper_name;
 }
 

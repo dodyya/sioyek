@@ -762,7 +762,7 @@ void DocumentView::reset_doc_state() {
 }
 
 void DocumentView::open_document(const std::wstring& doc_path,
-    bool* invalid_flag,
+    std::shared_ptr<std::atomic_bool> invalid_flag,
     bool load_prev_state,
     std::optional<OpenedBookState> prev_state,
     bool force_load_dimensions) {

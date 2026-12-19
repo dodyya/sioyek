@@ -1255,7 +1255,7 @@ MainWidget::MainWidget(fz_context* mupdf_context,
             is_render_invalidated = true;
         }
 
-        if (is_render_invalidated) {
+        if (background_redraw->exchange(false) || is_render_invalidated) {
             validate_render();
         }
         else if (is_ui_invalidated) {
@@ -2096,7 +2096,7 @@ void MainWidget::open_document(const std::wstring& path, std::optional<float> of
     }
 
     main_document_view->on_view_size_change(main_window_width, main_window_height);
-    main_document_view->open_document(path, &this->is_render_invalidated);
+    main_document_view->open_document(path, background_redraw);
     if (!doc()){
         // failed to open document
         return;
@@ -2180,7 +2180,7 @@ void MainWidget::open_document_at_location(const Path& path_,
     }
     std::wstring path = path_.get_path();
 
-    open_document(path, &this->is_render_invalidated, true, {}, true);
+    open_document(path, background_redraw, true, {}, true);
     bool has_document = main_document_view_has_document();
 
     if (has_document) {
@@ -2885,7 +2885,7 @@ void MainWidget::update_current_history_index() {
 void MainWidget::set_main_document_view_state(DocumentViewState new_view_state) {
 
     if ((!main_document_view_has_document()) || (main_document_view->get_document()->get_path() != new_view_state.document_path)) {
-        open_document(new_view_state.document_path, &this->is_ui_invalidated);
+        open_document(new_view_state.document_path, background_redraw);
 
         //setwindowtitle(qstring::fromstdwstring(new_view_state.document_path));
     }
@@ -3857,7 +3857,7 @@ bool MainWidget::overview_under_pos(WindowPos pos) {
     if (portal) {
         Document* dst_doc = document_manager->get_document_with_checksum(portal.value().dst.document_checksum);
         if (dst_doc) {
-            dst_doc->open(&is_render_invalidated, true);
+            dst_doc->open(background_redraw, true);
 
             dst_doc->load_page_dimensions(true);
             selected_portal_index = portal_index;
@@ -4537,7 +4537,7 @@ QRect MainWidget::get_helper_window_rect() {
 }
 
 void MainWidget::open_document(const std::wstring& doc_path,
-    bool* invalid_flag,
+    std::shared_ptr<std::atomic_bool> invalid_flag,
     bool load_prev_state,
     std::optional<OpenedBookState> prev_state,
     bool force_load_dimensions) {
@@ -4586,7 +4586,7 @@ void MainWidget::dropEvent(QDropEvent* event)
 //#endif
         //handle_args(QStringList() << QApplication::applicationFilePath() << QString::fromStdWString(path));
         push_state();
-        open_document(path, &is_render_invalidated);
+        open_document(path, background_redraw);
     }
 }
 // #endif
@@ -6729,7 +6729,7 @@ void MainWidget::handle_overview_to_portal() {
             if (destination_path) {
                 Document* doc = document_manager->get_document(destination_path.value());
                 if (doc) {
-                    doc->open(&is_render_invalidated, true);
+                    doc->open(background_redraw, true);
                     overview_state.absolute_offset_y = portal.dst.book_state.offset_y;
                     overview_state.doc = doc;
                     set_overview_page(overview_state);
@@ -9472,7 +9472,7 @@ void MainWidget::handle_overview_to_ruler_portal() {
         for (auto candid : candidates) {
             SmartViewCandidate smc;
             smc.doc = document_manager->get_document_with_checksum(candid.dst.document_checksum);
-            smc.doc->open(&is_render_invalidated, true);
+            smc.doc->open(background_redraw, true);
             smc.source_rect = candid.get_rectangle();
             smc.target_pos = AbsoluteDocumentPos{ 0, candid.dst.book_state.offset_y };
             smart_view_candidates.push_back(smc);
@@ -9996,7 +9996,7 @@ void MainWidget::framebuffer_screenshot(std::wstring file_path) {
 }
 
 bool MainWidget::is_render_ready(){
-    return !is_render_invalidated && !opengl_widget->zoom_pending() && !pdf_renderer->is_busy();
+    return !is_render_invalidated && !*background_redraw && !opengl_widget->zoom_pending() && !pdf_renderer->is_busy();
 }
 
 bool MainWidget::is_index_ready(){
@@ -10384,7 +10384,7 @@ void MainWidget::document_views_open_path(const std::vector<DocumentView*>& docu
 
     for (int i = 0; i < document_views.size(); i++) {
         if (is_helpers[i]) {
-            document_views[i]->open_document(new_path, &main_widgets[i]->is_render_invalidated);
+            document_views[i]->open_document(new_path, main_widgets[i]->background_redraw);
         }
         else{
             main_widgets[i]->open_document(new_path);
@@ -11890,13 +11890,13 @@ void MainWidget::set_state(QJsonObject state) {
 
 
     if (state.contains("document_path")) {
-        main_document_view->open_document(state["document_path"].toString().toStdWString(), &this->is_render_invalidated);
+        main_document_view->open_document(state["document_path"].toString().toStdWString(), background_redraw);
     }
 
     if (state.contains("document_checksum")) {
         std::optional<std::wstring> path = document_manager->get_path_from_hash(state["document_checksum"].toString().toStdString());
         if (path.has_value()) {
-            main_document_view->open_document(path.value(), &this->is_render_invalidated);
+            main_document_view->open_document(path.value(), background_redraw);
         }
     }
 

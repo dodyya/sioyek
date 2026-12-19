@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
 #include <optional>
@@ -89,7 +91,7 @@ private:
     std::map<int, std::vector<std::wstring>> cached_line_texts;
     std::deque<std::pair<int, CachedPageIndex>> cached_page_index;
 
-    bool super_fast_search_index_ready = false;
+    std::atomic_bool super_fast_search_index_ready = false;
     // super fast index is the concatenated text of all pages along with two lists which map the
     // characters to pages and rects of those characters this index is built only if the 
     // super_fast_search config option is enabled
@@ -128,6 +130,12 @@ private:
     // label of the pages, e.g. "i", "ii", "iii", "1", "2", "3", etc.
     std::vector<std::wstring> page_labels;
     std::mutex page_dims_mutex;
+    std::thread page_dimensions_thread;
+    std::thread drawing_load_thread;
+    std::thread checksum_thread;
+    std::atomic_bool stop_dimensions{false};
+    bool dimensions_swapped = false;
+    void join_background_tasks();
     std::string correct_password = "";
     bool password_was_correct = false;
     bool document_needs_password = false;
@@ -142,11 +150,11 @@ private:
 
     std::mutex document_indexing_mutex;
     std::optional<std::thread> document_indexing_thread = {};
-    bool is_document_indexing_required = true;
-    bool is_indexing = false;
-    bool are_highlights_loaded = false;
+    std::atomic_bool is_document_indexing_required = true;
+    std::atomic_bool is_indexing = false;
+    std::atomic_bool are_highlights_loaded = false;
     bool should_render_annotations = true;
-    bool should_reload_annotations = false;
+    std::atomic_bool should_reload_annotations = false;
 
     QDateTime last_update_time;
     CachedChecksummer* checksummer;
@@ -154,7 +162,7 @@ private:
     // we do some of the document processing in a background thread (for example indexing all the
     // figures/indices and computing page heights. we use this pointer to notify the main thread when
     // processing is complete.
-    bool* invalid_flag_pointer = nullptr;
+    std::shared_ptr<std::atomic_bool> invalid_flag_pointer = nullptr;
 
     int get_mark_index(char symbol);
     fz_outline* get_toc_outline();
@@ -253,7 +261,7 @@ public:
     bool has_toc();
     const std::vector<std::wstring>& get_flat_toc_names();
     const std::vector<int>& get_flat_toc_pages();
-    bool open(bool* invalid_flag, bool force_load_dimensions = false, std::string password = "", bool temp = false);
+    bool open(std::shared_ptr<std::atomic_bool> invalid_flag, bool force_load_dimensions = false, std::string password = "", bool temp = false);
     void reload(std::string password = "");
     QDateTime get_last_edit_time();
     unsigned int get_milies_since_last_document_update_time();
@@ -278,7 +286,7 @@ public:
     DocumentRect absolute_to_page_rect(AbsoluteRect abs_rect);
     QStandardItemModel* get_toc_model();
     int get_offset_page_number(float y_offset);
-    void index_document(bool* invalid_flag);
+    void index_document(std::shared_ptr<std::atomic_bool> invalid_flag);
     void stop_indexing();
     void delete_page_intersecting_drawings(int page, AbsoluteRect absolute_rect, bool mask[26]);
     void delete_all_page_drawings(int page);
@@ -353,7 +361,7 @@ public:
     std::vector<PagelessDocumentRect> get_page_flat_words(int page);
     std::vector<std::vector<PagelessDocumentRect>> get_page_flat_word_chars(int page);
     void clear_document_caches();
-    void load_document_caches(bool* invalid_flag, bool force_now);
+    void load_document_caches(std::shared_ptr<std::atomic_bool> invalid_flag, bool force_now);
     int reflow(int page);
     void update_highlight_add_text_annotation(const std::string& uuid, const std::wstring& text_annot);
     void update_highlight_type(const std::string& uuid, char new_type);

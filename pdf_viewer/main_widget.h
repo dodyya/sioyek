@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <memory>
 
 #ifndef MAIN_WIDGET_DEFINE
 #define MAIN_WIDGET_DEFINE
@@ -372,6 +374,7 @@ public:
     // being invalid could be a latex document that is changed since being loaded). This just means that
     // the current drawing of MainWidget is not correct (for example due to moving vertically)
     bool is_render_invalidated = false;
+    std::shared_ptr<std::atomic_bool> background_redraw = std::make_shared<std::atomic_bool>(false);
 
     // determines if the UI is invalid and needs to be updated
     // this can be the case for example when updating the search progress
@@ -861,7 +864,7 @@ public:
     std::optional<std::wstring> get_overview_paper_name();
     std::optional<AbsoluteRect> get_overview_source_rect();
 
-    void open_document(const std::wstring& doc_path, bool* invalid_flag, bool load_prev_state = true, std::optional<OpenedBookState> prev_state = {}, bool foce_load_dimensions = false);
+    void open_document(const std::wstring& doc_path, std::shared_ptr<std::atomic_bool> invalid_flag, bool load_prev_state = true, std::optional<OpenedBookState> prev_state = {}, bool foce_load_dimensions = false);
     void finish_pending_download_portal(std::wstring download_paper_name, std::wstring downloaded_file_path);
 
     std::optional<Portal> get_portal_under_absolute_pos(AbsoluteDocumentPos abspos, int* index=nullptr);
