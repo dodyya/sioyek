@@ -397,3 +397,5 @@ flake*
 # ctags
 tags
 .vscode
+
+/build-book/

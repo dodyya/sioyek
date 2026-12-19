@@ -2,6 +2,38 @@
 
 Sioyek is a PDF viewer with a focus on textbooks and research papers.
 
+## Book for macOS
+
+This fork follows [ahrm/sioyek](https://github.com/ahrm/sioyek) from `d0b2c19`.
+The default branch is `book-macos`. It adds an animated Dock icon and a
+second-click toggle. During zoom, cached textures scale immediately. After
+85 ms of inactivity the reader requests the final resolution. Reduce Motion
+or `SIOYEK_NO_BOOK_FLIGHT=1` disables the animation.
+
+`book-v8` records the original customization. `book-v9` includes fixes for
+search boundaries and cancellation, document reloads, cache eviction,
+render ownership and zoom completion. Search ranges such as `<1,3>needle`
+are one-based and inclusive.
+
+### Apple Silicon build
+
+Tested on macOS 26 with Xcode command line tools, Homebrew Qt 6.12
+(`qmake` and `macdeployqt` on PATH), and Python 3. From the repository root
+run the following commands.
+
+```sh
+git submodule update --init --recursive
+make -C mupdf HAVE_GLUT=no -j6
+bash scripts/book/build.sh
+```
+
+The build runs the headless regression suite in `tests/` and produces
+`build-book/sioyek.app` with an ad hoc signature. It leaves Applications
+untouched. To rerun the tests from the build directory, use
+`make -f ../tests/regression.mk check-book`. The tests generate a temporary
+33-page PDF and isolated databases. The offscreen Qt backend exercises
+the zoom timer and readiness logic without drawing an OpenGL window.
+
 # Development Branch FAQ
 
 ## Q: There are build errors with Qt 5.*.
