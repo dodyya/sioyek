@@ -9996,7 +9996,7 @@ void MainWidget::framebuffer_screenshot(std::wstring file_path) {
 }
 
 bool MainWidget::is_render_ready(){
-    return  (!is_render_invalidated) && (!pdf_renderer->is_busy());
+    return !is_render_invalidated && !opengl_widget->zoom_pending() && !pdf_renderer->is_busy();
 }
 
 bool MainWidget::is_index_ready(){

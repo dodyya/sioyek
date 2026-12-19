@@ -87,16 +87,13 @@ class PdfRenderer : public QObject {
     std::mutex search_request_mutex;
     std::mutex cached_response_mutex;
     std::vector<std::mutex> pixmap_drop_mutex;
-    std::vector<fz_context*> thread_contexts;
+    std::condition_variable render_available;
     int num_cached_pages = 5;
 
     std::mutex searching_mutex;
     std::vector<std::mutex> thread_rendering_mutex;
 
     QTimer garbage_collect_timer;
-
-    bool* should_quit_pointer = nullptr;
-    bool are_documents_invalidated = false;
 
     int num_threads = 0;
 
@@ -113,7 +110,7 @@ class PdfRenderer : public QObject {
 public:
     bool no_rerender = false;
 
-    PdfRenderer(int num_threads, bool* should_quit_pointer, fz_context* context_to_clone);
+    PdfRenderer(int num_threads, fz_context* context_to_clone);
     ~PdfRenderer();
     void clear_cache();
 
@@ -126,7 +123,7 @@ public:
     void add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices);
     void add_search_request(SearchRequest request);
 
-    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom = 0);
+    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom = 0, bool* exact = nullptr);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void add_password(std::wstring path, std::string password);
     void debug();

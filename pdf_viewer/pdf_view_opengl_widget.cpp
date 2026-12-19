@@ -766,13 +766,14 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
     zoom_settle.setTimerType(Qt::PreciseTimer);
     zoom_settle.setInterval(85);
     connect(&zoom_settle, &QTimer::timeout, this, [this] {
+        waiting_for_exact = true;
         zoom_refresh.start();
         update();
     });
     // Show sharp text as soon as the worker finishes instead of waiting
     // for the normal 200 ms validation tick. No polling or idle repaints.
     connect(pdf_renderer, &PdfRenderer::render_advance, this, [this] {
-        if (zoom_refresh.isValid() && zoom_refresh.elapsed() < 350) update();
+        if (waiting_for_exact || (zoom_refresh.isValid() && zoom_refresh.elapsed() < 350)) update();
     }, Qt::QueuedConnection);
     creation_time = QDateTime::currentDateTime();
 
@@ -845,6 +846,12 @@ int PdfViewOpenGLWidget::get_num_search_results() {
 
 int PdfViewOpenGLWidget::get_current_search_result_index() {
     return current_search_result_index;
+}
+
+bool PdfViewOpenGLWidget::zoom_pending() {
+    return isVisible() && valid_document() &&
+        (zoom_settle.isActive() || waiting_for_exact ||
+         (zoom_document == doc() && last_view_zoom != document_view->get_zoom_level()));
 }
 
 bool PdfViewOpenGLWidget::valid_document() {
@@ -1085,6 +1092,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             const float longest = std::max(slice_document_width / nh, slice_document_height / nv);
             preview_zoom = 1280.f / (std::max(1.f, longest) * devicePixelRatioF());
         }
+        bool exact = false;
         GLuint texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
             page_number,
             doc(in_overview)->should_render_pdf_annotations(),
@@ -1094,7 +1102,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             zoom_level,
             devicePixelRatioF(),
             &rendered_width,
-            &rendered_height, preview_zoom);
+            &rendered_height, preview_zoom, &exact);
+        if (!in_overview && zoom_refresh.isValid() && !exact) waiting_for_exact = true;
 
         if (is_helper && !texture){
             is_helper_waiting_for_render = true;
@@ -1424,6 +1433,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
         zoom_settle.start();
     }
     last_view_zoom = view_zoom;
+    waiting_for_exact = false;
     std::vector<int> visible_pages;
     document_view->get_visible_pages(document_view->get_view_height(), visible_pages);
 

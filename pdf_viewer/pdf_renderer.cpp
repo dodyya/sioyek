@@ -18,12 +18,10 @@ extern float CUSTOM_COLOR_CONTRAST;
 extern int MAX_PENDING_REQUESTS;
 extern unsigned int CACHE_INVALID_MILIES;
 
-PdfRenderer::PdfRenderer(int num_threads, bool* should_quit_pointer, fz_context* context_to_clone) : context_to_clone(context_to_clone),
+PdfRenderer::PdfRenderer(int num_threads, fz_context* context_to_clone) : context_to_clone(context_to_clone),
 pixmaps_to_drop(num_threads),
 pixmap_drop_mutex(num_threads),
 thread_rendering_mutex(num_threads),
-thread_contexts(num_threads),
-should_quit_pointer(should_quit_pointer),
 num_threads(num_threads)
 {
 
@@ -59,14 +57,21 @@ void PdfRenderer::start_threads() {
 void PdfRenderer::join_threads()
 {
     {
-        std::lock_guard lock(search_request_mutex);
+        std::scoped_lock lock(search_request_mutex, pending_requests_mutex);
         stopping = true;
     }
     search_available.notify_all();
+    render_available.notify_all();
     for (auto& worker : worker_threads) {
         worker.join();
     }
     search_thread.join();
+    for (auto& response : cached_responses) {
+        if (!response.texture) fz_drop_pixmap(context_to_clone, response.pixmap);
+    }
+    cached_responses.clear();
+    for (auto& entry : opened_documents) fz_drop_document(context_to_clone, entry.second);
+    opened_documents.clear();
 }
 
 
@@ -103,6 +108,7 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
             pending_render_requests.erase(pending_render_requests.begin());
         }
         pending_requests_mutex.unlock();
+        render_available.notify_one();
     }
     else {
         std::wcout << "Error: could not find documnet" << std::endl;
@@ -118,7 +124,8 @@ void PdfRenderer::add_search_request(SearchRequest request) {
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom, bool* exact) {
+    if (exact) *exact = false;
     //fz_document* doc = get_document_with_path(path);
     if (path.size() > 0) {
         RenderRequest req;
@@ -187,6 +194,7 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
             }
         }
         cached_response_mutex.unlock();
+        if (exact) *exact = result != 0;
         if (result == 0) {
             if (preview_zoom > 0) {
                 GLuint cached = try_closest_rendered_page(path, page, should_render_annotations,
@@ -269,7 +277,7 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     that created them, so we add old pixmaps to pixmaps_to_delete and delete them later from the worker thread
     */
 
-    if (no_rerender) {
+    if (no_rerender && !force_all && !invalidate_all) {
         // don't release while resizing, can cause a blank screen
         return;
     }
@@ -277,40 +285,29 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     cached_response_mutex.lock();
     std::vector<int> indices_to_delete;
     unsigned int now = QDateTime::currentMSecsSinceEpoch();
-    std::vector<int> cached_response_times;
-
-    for (size_t i = 0; i < cached_responses.size(); i++) {
-        cached_response_times.push_back(now - cached_responses[i].last_access_time);
+    std::vector<unsigned int> ages;
+    if (force_all || invalidate_all) {
+        std::lock_guard lock(opened_documents_mutex);
+        for (auto& entry : opened_documents) fz_drop_document(context_to_clone, entry.second);
+        opened_documents.clear();
+    }
+    for (auto& response : cached_responses) {
+        if (invalidate_all) response.invalid = true;
+        if (!response.invalid && !response.pending) ages.push_back(now - response.last_access_time);
     }
 
-    int N = num_cached_pages * NUM_V_SLICES * NUM_H_SLICES;
-
-    if (invalidate_all) {
-        for (size_t i = 0; i < cached_responses.size(); i++) {
-            cached_responses[i].invalid = true;
-        }
-        are_documents_invalidated = true;
+    const size_t keep = size_t(std::max(0, num_cached_pages)) *
+        std::max(1, NUM_V_SLICES) * std::max(1, NUM_H_SLICES);
+    unsigned int threshold = CACHE_INVALID_MILIES;
+    if (keep > 0 && keep < ages.size()) {
+        std::nth_element(ages.begin(), ages.begin() + keep - 1, ages.end());
+        threshold = std::max(threshold, ages[keep - 1]);
     }
-
-    if (force_all) {
-        for (size_t i = 0; i < cached_responses.size(); i++) {
+    for (size_t i = 0; i < cached_responses.size(); ++i) {
+        const auto& response = cached_responses[i];
+        if (force_all || response.invalid ||
+            (!response.pending && keep < ages.size() && now - response.last_access_time > threshold)) {
             indices_to_delete.push_back(i);
-        }
-        are_documents_invalidated = true;
-    }
-    else if (cached_response_times.size() > (size_t) N) {
-        // we never delete N most recent pages
-        // todo: make this configurable
-        std::nth_element(cached_response_times.begin(), cached_response_times.begin() + N - 1, cached_response_times.end());
-
-
-        unsigned int time_threshold = now - cached_response_times[N - 1];
-
-        for (size_t i = 0; i < cached_responses.size(); i++) {
-            if ((cached_responses[i].last_access_time < time_threshold)
-                && ((now - cached_responses[i].last_access_time) > CACHE_INVALID_MILIES)) {
-                indices_to_delete.push_back(i);
-            }
         }
     }
 
@@ -321,7 +318,7 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
         RenderResponse resp = cached_responses[index_to_delete];
 
         pixmap_drop_mutex[resp.thread].lock();
-        if (resp.texture == 0) {
+        if (resp.texture == 0 && resp.pixmap) {
             pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
         }
         pixmap_drop_mutex[resp.thread].unlock();
@@ -401,6 +398,7 @@ void PdfRenderer::run_search(int thread_index) {
             if ((done + 1) % 16 == 0 && done + 1 < count) publish(float(done + 1) / count);
             page = page == last ? first : page + 1;
         }
+        fz_drop_document(ctx, doc);
         if (!stopping && !*req.cancelled) publish(1.0f);
     }
     fz_drop_context(ctx);
@@ -411,37 +409,27 @@ PdfRenderer::~PdfRenderer() {
 
 fz_document* PdfRenderer::get_document_with_path(int thread_index, fz_context* mupdf_context, std::wstring path) {
 
-    std::pair<int, std::wstring> document_id = std::make_pair(thread_index, path);
+    // The cache and each active job hold separate references. A reload can
+    // evict the cache while a worker is still using the previous revision.
+    const auto key = std::make_pair(thread_index, path);
+    std::lock_guard lock(opened_documents_mutex);
+    auto found = opened_documents.find(key);
+    if (found != opened_documents.end()) return fz_keep_document(mupdf_context, found->second);
 
-    {
-        std::lock_guard<std::mutex> lock(opened_documents_mutex);
-        if (opened_documents.find(document_id) != opened_documents.end()) {
-            return opened_documents.at(document_id);
-        }
-    }
-
-    fz_document* ret_val = nullptr;
+    fz_document* doc = nullptr;
+    fz_var(doc);
     fz_try(mupdf_context) {
-        //		ret_val = fz_open_document(mupdf_context, utf8_encode(path).c_str());
-        ret_val = open_document_with_file_name(mupdf_context, path);
-
-        if (fz_needs_password(mupdf_context, ret_val)) {
-            if (document_passwords.find(path) != document_passwords.end()) {
-                fz_authenticate_password(mupdf_context, ret_val, document_passwords[path].c_str());
-            }
-        }
-
-        {
-
-            std::lock_guard<std::mutex> lock(opened_documents_mutex);
-            opened_documents[make_pair(thread_index, path)] = ret_val;
+        doc = open_document_with_file_name(mupdf_context, path);
+        if (doc && fz_needs_password(mupdf_context, doc) && document_passwords.count(path)) {
+            fz_authenticate_password(mupdf_context, doc, document_passwords.at(path).c_str());
         }
     }
     fz_catch(mupdf_context) {
-        std::wcout << "Error: could not open document" << std::endl;
+        fz_drop_document(mupdf_context, doc);
+        return nullptr;
     }
-
-    return ret_val;
+    if (doc) opened_documents.emplace(key, fz_keep_document(mupdf_context, doc));
+    return doc;
 }
 
 void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context) {
@@ -464,44 +452,21 @@ void PdfRenderer::clear_cache() {
 
 void PdfRenderer::run(int thread_index) {
     fz_context* mupdf_context = init_context();
-    thread_contexts[thread_index] = mupdf_context;
+    while (!stopping) {
+        delete_old_pixmaps(thread_index, mupdf_context);
+        std::unique_lock queue_lock(pending_requests_mutex);
+        thread_busy_status[thread_index] = false;
+        render_available.wait_for(queue_lock, std::chrono::milliseconds(100),
+            [&] { return stopping || !pending_render_requests.empty(); });
+        if (stopping) break;
+        if (pending_render_requests.empty()) continue;
+        RenderRequest req = std::move(pending_render_requests.back());
+        pending_render_requests.pop_back();
+        thread_busy_status[thread_index] = true;
+        queue_lock.unlock();
 
-    while (!(*should_quit_pointer)) {
-        pending_requests_mutex.lock();
-
-        while (pending_render_requests.size() == 0) {
-            pending_requests_mutex.unlock();
-            cached_response_mutex.lock();
-            for (int i = 0; i < cached_responses.size(); i++) {
-                if ((cached_responses[i].thread == thread_index) && (cached_responses[i].texture == 0) && (cached_responses[i].pixmap == nullptr)) {
-                    cached_responses[i].invalid = true;
-                }
-            }
-            cached_response_mutex.unlock();
-            delete_old_pixmaps(thread_index, mupdf_context);
-            if (*should_quit_pointer) break;
-
-            thread_busy_status[thread_index] = false;
-            sleep_ms(100);
-            pending_requests_mutex.lock();
-        }
-        if (*should_quit_pointer) break;
-        //cout << "worker thread running ... pending requests: " << pending_render_requests.size() << endl;
-
-        RenderRequest req = pending_render_requests[pending_render_requests.size() - 1];
-
-        // if the request is already rendered, just return the previous result
+        std::lock_guard rendering(thread_rendering_mutex[thread_index]);
         cached_response_mutex.lock();
-
-        if (are_documents_invalidated) {
-            std::lock_guard<std::mutex> lock(opened_documents_mutex);
-            for (auto [_, document] : opened_documents) {
-                fz_drop_document(mupdf_context, document);
-            }
-            opened_documents.clear();
-            are_documents_invalidated = false;
-        }
-
         bool is_already_rendered = false;
         for (const auto& cached_rep : cached_responses) {
             if ((cached_rep.request == req) && (cached_rep.invalid == false)) is_already_rendered = true;
@@ -519,36 +484,29 @@ void PdfRenderer::run(int thread_index) {
         }
 
         cached_response_mutex.unlock();
-        pending_render_requests.pop_back();
-        pending_requests_mutex.unlock();
-        thread_rendering_mutex[thread_index].lock();
-        thread_busy_status[thread_index] = true;
+        if (is_already_rendered) continue;
 
-        if (!is_already_rendered) {
-
-            fz_try(mupdf_context) {
+        fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
+        fz_pixmap* rendered_pixmap = nullptr;
+        fz_page* page = nullptr;
+        fz_device* draw_device = nullptr;
+        fz_var(rendered_pixmap);
+        fz_var(page);
+        fz_var(draw_device);
+        fz_try(mupdf_context) {
+            if (doc) {
                 fz_matrix transform_matrix = fz_pre_scale(fz_identity, req.zoom_level * req.display_scale, req.zoom_level * req.display_scale);
-                fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
-                fz_pixmap* rendered_pixmap = nullptr;
-
-                //if (AUTO_EMBED_ANNOTATIONS) {
-                //	fz_page* page = fz_load_page(mupdf_context, doc, req.page);
-                //	rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
-                //	fz_drop_page(mupdf_context, page);
-                //}
-                //else {
                 if (req.slice_index == -1) {
                     if (req.should_render_annotations) {
                         rendered_pixmap = fz_new_pixmap_from_page_number(mupdf_context, doc, req.page, transform_matrix, fz_device_rgb(mupdf_context), 0);
                     }
                     else {
-                        fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                        page = fz_load_page(mupdf_context, doc, req.page);
                         rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
-                        fz_drop_page(mupdf_context, page);
                     }
                 }
                 else {
-                    fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                    page = fz_load_page(mupdf_context, doc, req.page);
                     fz_rect rect = fz_bound_page(mupdf_context, page);
 
                     fz_irect bbox = get_index_irect(rect, req.slice_index, transform_matrix, req.num_h_slices, req.num_v_slices);
@@ -556,7 +514,7 @@ void PdfRenderer::run(int thread_index) {
                     rendered_pixmap = fz_new_pixmap_with_bbox(mupdf_context, fz_device_rgb(mupdf_context), bbox, nullptr, 0); // todo: use alpha
 
                     fz_clear_pixmap_with_value(mupdf_context, rendered_pixmap, 0xFF);
-                    fz_device* draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
+                    draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
 
                     if (req.should_render_annotations) {
                         fz_run_page(mupdf_context, page, draw_device, fz_identity, nullptr); // todo: use cookie to report progress
@@ -566,8 +524,6 @@ void PdfRenderer::run(int thread_index) {
                     }
 
                     fz_close_device(mupdf_context, draw_device);
-                    fz_drop_device(mupdf_context, draw_device);
-                    fz_drop_page(mupdf_context, page);
 
                 }
 
@@ -575,38 +531,46 @@ void PdfRenderer::run(int thread_index) {
                     fz_gamma_pixmap(mupdf_context, rendered_pixmap, GAMMA);
                 }
 
-                RenderResponse resp;
-                resp.thread = thread_index;
-                resp.request = req;
-                resp.texture = 0;
-                resp.invalid = false;
-
-                cached_response_mutex.lock();
-                int index = get_pending_response_index_with_thread_index(req, thread_index);
-                if (index >= 0) {
-                    cached_responses[index].last_access_time = QDateTime::currentMSecsSinceEpoch();
-                    cached_responses[index].pixmap = rendered_pixmap;
-                    cached_responses[index].width = rendered_pixmap->w;
-                    cached_responses[index].height = rendered_pixmap->h;
-                    cached_responses[index].pending = false;
-                }
-
-                cached_response_mutex.unlock();
-
-                emit render_advance();
-
-            }
-            fz_catch(mupdf_context) {
-                std::cerr << "Error: could not render page" << std::endl;
             }
         }
-        thread_rendering_mutex[thread_index].unlock();
-
+        fz_always(mupdf_context) {
+            fz_drop_device(mupdf_context, draw_device);
+            fz_drop_page(mupdf_context, page);
+            fz_drop_document(mupdf_context, doc);
+        }
+        fz_catch(mupdf_context) {
+            fz_drop_pixmap(mupdf_context, rendered_pixmap);
+            rendered_pixmap = nullptr;
+            std::cerr << "Error: could not render page" << std::endl;
+        }
+        {
+            std::lock_guard lock(cached_response_mutex);
+            int index = get_pending_response_index_with_thread_index(req, thread_index);
+            if (index >= 0 && rendered_pixmap) {
+                auto& response = cached_responses[index];
+                response.last_access_time = QDateTime::currentMSecsSinceEpoch();
+                response.pixmap = rendered_pixmap;
+                response.width = rendered_pixmap->w;
+                response.height = rendered_pixmap->h;
+                response.pending = false;
+                rendered_pixmap = nullptr;
+            } else if (index >= 0) {
+                cached_responses.erase(cached_responses.begin() + index);
+            }
+        }
+        // If invalidation removed the pending entry, the worker still owns its pixmap.
+        fz_drop_pixmap(mupdf_context, rendered_pixmap);
+        emit render_advance();
     }
+    delete_old_pixmaps(thread_index, mupdf_context);
+    fz_drop_context(mupdf_context);
 }
 
 void PdfRenderer::add_password(std::wstring path, std::string password) {
-    document_passwords[path] = password;
+    {
+        std::lock_guard lock(opened_documents_mutex);
+        document_passwords[path] = password;
+    }
     delete_old_pages(true, false);
 }
 
@@ -640,6 +604,7 @@ bool operator==(const RenderRequest& lhs, const RenderRequest& rhs) {
 
 
 bool PdfRenderer::is_busy() {
+    std::lock_guard lock(pending_requests_mutex);
     for (int i = 0; i < num_threads; i++) {
         if (thread_busy_status[i]) {
             return true;
@@ -655,15 +620,6 @@ void PdfRenderer::free_all_resources_for_document(std::wstring doc_path) {
     }
     
     delete_old_pages(true, true); // todo: this is overkill, just delete the pixmaps for the document
-
-    for (int i = 0; i < num_threads; i++) {
-        auto index = std::make_pair(i, doc_path);
-        if (opened_documents.find(index) != opened_documents.end()) {
-            fz_document* doc_to_delete = opened_documents[index];
-            fz_drop_document(thread_contexts[i], doc_to_delete);
-            opened_documents.erase(index);
-        }
-    }
 
     for (int i = 0; i < num_threads; i++) {
         thread_rendering_mutex[i].unlock();

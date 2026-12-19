@@ -861,7 +861,7 @@ int main(int argc, char* args[]) {
 
     bool quit = false;
 
-    PdfRenderer* pdf_renderer = new PdfRenderer(4, &quit, mupdf_context);
+    PdfRenderer* pdf_renderer = new PdfRenderer(4, mupdf_context);
     pdf_renderer->set_num_cached_pages(NUM_CACHED_PAGES);
     pdf_renderer->start_threads();
 

@@ -115,6 +115,7 @@ private:
 
     // Each view settles independently, including helper windows.
     QTimer zoom_settle;
+    bool waiting_for_exact = false;
     QElapsedTimer zoom_refresh;
     Document* zoom_document = nullptr;
     float last_view_zoom = 0;
@@ -254,6 +255,7 @@ public:
     int get_num_search_results();
     int get_current_search_result_index();
     bool valid_document();
+    bool zoom_pending();
     std::optional<SearchResult> set_search_result_offset(int offset);
     std::optional<SearchResult> get_current_search_result();
     void goto_search_result(int offset, bool overview = false);
