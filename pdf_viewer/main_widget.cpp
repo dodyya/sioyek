@@ -10004,7 +10004,7 @@ bool MainWidget::is_index_ready(){
 }
 
 bool MainWidget::is_search_ready() {
-    return !pdf_renderer->is_search_busy();
+    return !opengl_widget->search_pending();
 }
 
 void MainWidget::advance_waiting_command(std::string waiting_command_name) {

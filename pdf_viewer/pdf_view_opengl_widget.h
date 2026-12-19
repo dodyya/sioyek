@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <memory>
 
 #include <vector>
 #include <string>
@@ -124,9 +126,9 @@ private:
     ConfigManager* config_manager = nullptr;
     std::vector<SearchResult> search_results;
     int current_search_result_index = -1;
-    std::mutex search_results_mutex;
     bool is_search_cancelled = true;
-    bool is_searching;
+    bool is_searching = false;
+    std::shared_ptr<std::atomic_bool> search_cancelled;
     bool should_highlight_links = false;
     bool should_highlight_words = false;
     bool should_show_numbers = false;
@@ -294,6 +296,7 @@ public:
 
     void bind_program(ColorPalette forced_palette=ColorPalette::None);
     void cancel_search();
+    bool search_pending() const { return is_searching; }
     //void window_pos_to_overview_pos(float window_x, float window_y, float* doc_offset_x, float* doc_offset_y, int* doc_page);
     DocumentPos window_pos_to_overview_pos(NormalizedWindowPos window_pos);
     void rotate_clockwise();

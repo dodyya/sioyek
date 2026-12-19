@@ -5,6 +5,10 @@
 #include <mupdf/fitz.h>
 #include <mutex>
 #include <variant>
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <condition_variable>
 #include <unordered_map>
 #include <map>
 #include <optional>
@@ -35,10 +39,9 @@ struct SearchRequest {
     std::wstring path;
     int start_page;
     std::wstring search_term;
-    std::vector<SearchResult>* search_results;
-    std::mutex* search_results_mutex;
-    float* percent_done = nullptr;
-    bool* is_searching = nullptr;
+    SearchCaseSensitivity sensitivity;
+    std::shared_ptr<std::atomic_bool> cancelled;
+    std::function<void(std::vector<SearchResult>, float)> deliver;
     std::optional<std::pair<int, int>> range;
     bool is_regex = false;
 };
@@ -71,12 +74,13 @@ class PdfRenderer : public QObject {
     std::map<std::pair<int, std::wstring>, fz_document*> opened_documents;
 
     std::vector<RenderRequest> pending_render_requests;
-    std::optional<SearchRequest> pending_search_request;
+    std::deque<SearchRequest> pending_search_requests;
+    std::condition_variable search_available;
     std::vector<RenderResponse> cached_responses;
     std::vector<std::thread> worker_threads;
     std::thread search_thread;
     std::vector<bool> thread_busy_status;
-    bool search_is_busy = false;
+    std::atomic_bool stopping{false};
 
     std::mutex opened_documents_mutex;
     std::mutex pending_requests_mutex;
@@ -118,19 +122,9 @@ public:
     void free_all_resources_for_document(std::wstring doc_path);
 
     bool is_busy();
-    bool is_search_busy();
     //should only be called from the main thread
     void add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices);
-    void add_request(std::wstring document_path,
-        int page,
-        std::wstring term,
-        bool is_regex,
-        std::vector<SearchResult>* out,
-        float* percent_done,
-        bool* is_searching,
-        std::mutex* mut,
-        std::optional<std::pair<int,
-        int>> range = {});
+    void add_search_request(SearchRequest request);
 
     GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom = 0);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);

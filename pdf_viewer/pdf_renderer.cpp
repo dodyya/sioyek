@@ -58,6 +58,11 @@ void PdfRenderer::start_threads() {
 
 void PdfRenderer::join_threads()
 {
+    {
+        std::lock_guard lock(search_request_mutex);
+        stopping = true;
+    }
+    search_available.notify_all();
     for (auto& worker : worker_threads) {
         worker.join();
     }
@@ -103,37 +108,12 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
         std::wcout << "Error: could not find documnet" << std::endl;
     }
 }
-void PdfRenderer::add_request(std::wstring document_path,
-    int page,
-    std::wstring term,
-    bool is_regex,
-    std::vector<SearchResult>* out,
-    float* percent_done,
-    bool* is_searching,
-    std::mutex* mut,
-    std::optional<std::pair<int, int>> range) {
-
-    //fz_document* doc = get_document_with_path(document_path);
-    if (document_path.size() > 0) {
-
-        SearchRequest req;
-        req.path = document_path;
-        req.start_page = page;
-        req.search_term = term;
-        req.search_results_mutex = mut;
-        req.search_results = out;
-        req.percent_done = percent_done;
-        req.is_searching = is_searching;
-        req.range = range;
-        req.is_regex = is_regex;
-
-        search_request_mutex.lock();
-        pending_search_request = req;
-        search_request_mutex.unlock();
+void PdfRenderer::add_search_request(SearchRequest request) {
+    {
+        std::lock_guard lock(search_request_mutex);
+        pending_search_requests.push_back(std::move(request));
     }
-    else {
-        std::wcout << "Error: could not find document" << std::endl;
-    }
+    search_available.notify_one();
 }
 
 //should only be called from the main thread
@@ -355,113 +335,75 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     cached_response_mutex.unlock();
 }
 
-void PdfRenderer::run_search(int thread_index)
-{
-    fz_context* mupdf_context = init_context();
+static int search_page_count(fz_context* ctx, fz_document* doc) {
+    if (!doc) return 0;
+    int count = 0;
+    fz_try(ctx) { count = fz_count_pages(ctx, doc); }
+    fz_catch(ctx) { return 0; }
+    return count;
+}
 
-    while (!(*should_quit_pointer)) {
-        if (pending_search_request.has_value()) {
+static fz_stext_page* search_page(fz_context* ctx, fz_document* doc, int page) {
+    fz_stext_page* text = nullptr;
+    // MuPDF handles the underlying page lifetime here.
+    fz_try(ctx) { text = fz_new_stext_page_from_page_number(ctx, doc, page, nullptr); }
+    fz_catch(ctx) { return nullptr; }
+    return text;
+}
 
-            search_request_mutex.lock();
-            SearchRequest req = pending_search_request.value();
-            pending_search_request = {};
-            search_request_mutex.unlock();
-
-            SearchCaseSensitivity search_case_sensitivity = SearchCaseSensitivity::CaseInsensitive;
-            if (CASE_SENSITIVE_SEARCH) search_case_sensitivity = SearchCaseSensitivity::CaseSensitive;
-            if (SMARTCASE_SEARCH) search_case_sensitivity = SearchCaseSensitivity::SmartCase;
-
-            search_is_busy = true;
-            searching_mutex.lock();
-            fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
-
-            int num_pages_in_document = fz_count_pages(mupdf_context, doc);
-
-            int page_begin = 0;
-            int page_end = num_pages_in_document - 1;
-
-            if (req.range) {
-                page_begin = req.range.value().first;
-                page_end = req.range.value().second;
-            }
-            // make sure page range is valid {
-            if (page_begin < 0) page_begin = 0;
-            if (page_begin > num_pages_in_document - 1) page_begin = num_pages_in_document - 1;
-            if (page_end < 0) page_end = 0;
-            if (page_end > num_pages_in_document - 1) page_end = num_pages_in_document - 1;
-            //}
-
-            int num_pages = page_end - page_begin + 1;
-
-            req.search_results_mutex->lock();
-            req.search_results->clear();
-            *req.is_searching = true;
-            req.search_results_mutex->unlock();
-
-            if (req.start_page > page_end || req.start_page < page_begin) {
-                req.start_page = page_begin;
-            }
-
-            int num_handled_pages = 0;
-            int i = req.start_page;
-            while (num_handled_pages < num_pages && (!pending_search_request.has_value()) && (!(*should_quit_pointer))) {
-                num_handled_pages++;
-
-                fz_page* page = fz_load_page(mupdf_context, doc, i);
-
-                fz_stext_page* stext_page = fz_new_stext_page_from_page_number(mupdf_context, doc, i, nullptr);
-
-                std::vector<fz_stext_char*> flat_chars;
-                get_flat_chars_from_stext_page(stext_page, flat_chars, false);
-                std::wstring page_text;
-                std::vector<int> page_begin_indices;
-                flat_char_prism2(flat_chars, i, page_text, page_begin_indices);
-                req.search_results_mutex->lock();
-
-                std::vector<SearchResult> page_results;
-                if (req.is_regex == false) {
-                    page_results = search_text_with_index(page_text, page_begin_indices, req.search_term, search_case_sensitivity, 0, 0, 0);
-                }
-                else {
-                    page_results = search_regex_with_index(page_text, page_begin_indices, req.search_term, search_case_sensitivity, 0, 0, 0);
-                }
-
-                for (auto& pr : page_results) {
-                    pr.page = i;
-                }
-
-                req.search_results->insert(req.search_results->end(), page_results.begin(), page_results.end());
-                req.search_results_mutex->unlock();
-
-                if (num_handled_pages % 16 == 0) {
-                    *req.percent_done = (float)num_handled_pages / num_pages;
-                    //*invalidate_pointer = true;
-                    emit search_advance();
-                }
-
-                fz_drop_stext_page(mupdf_context, stext_page);
-
-
-                i++;
-                if (i > page_end) {
-                    i = page_begin;
-                }
-            }
-            searching_mutex.unlock();
-            req.search_results_mutex->lock();
-            *req.is_searching = false;
-            //*invalidate_pointer = true;
-            //if (on_search_invalidate) {
-            //	on_search_invalidate();
-            //}
-            emit search_advance();
-            req.search_results_mutex->unlock();
+void PdfRenderer::run_search(int thread_index) {
+    fz_context* ctx = init_context();
+    while (!stopping) {
+        SearchRequest req;
+        {
+            std::unique_lock lock(search_request_mutex);
+            search_available.wait(lock, [&] { return stopping || !pending_search_requests.empty(); });
+            if (stopping) break;
+            req = std::move(pending_search_requests.front());
+            pending_search_requests.pop_front();
         }
-        else {
-            search_is_busy = false;
-            sleep_ms(100);
+        if (*req.cancelled) continue;
+        std::lock_guard search_lock(searching_mutex);
+        fz_document* doc = get_document_with_path(thread_index, ctx, req.path);
+        int first = req.range ? std::max(0, req.range->first) : 0;
+        int last = search_page_count(ctx, doc) - 1;
+        if (req.range) last = std::min(last, req.range->second);
+        int page = req.start_page;
+        if (page < first || page > last) page = first;
+        std::vector<SearchResult> batch;
+        auto publish = [&](float progress) {
+            QMetaObject::invokeMethod(this, [this, cancelled = req.cancelled, deliver = req.deliver,
+                results = std::move(batch), progress]() mutable {
+                // Recheck on the GUI thread, including for messages queued before Escape.
+                if (stopping || *cancelled) return;
+                deliver(std::move(results), progress);
+                emit search_advance();
+            }, Qt::QueuedConnection);
+            batch.clear();
+        };
+        const int count = last - first + 1;
+        for (int done = 0; done < count && !stopping && !*req.cancelled; ++done) {
+            if (auto* text = search_page(ctx, doc, page)) {
+                std::vector<fz_stext_char*> chars;
+                get_flat_chars_from_stext_page(text, chars, false);
+                std::wstring content;
+                std::vector<int> starts;
+                flat_char_prism2(chars, page, content, starts);
+                fz_drop_stext_page(ctx, text);
+                auto hits = req.is_regex
+                    ? search_regex_with_index(content, starts, req.search_term, req.sensitivity, 0, 0, 0)
+                    : search_text_with_index(content, starts, req.search_term, req.sensitivity, 0, 0, 0);
+                for (auto& hit : hits) {
+                    hit.page = page;
+                    batch.push_back(std::move(hit));
+                }
+            }
+            if ((done + 1) % 16 == 0 && done + 1 < count) publish(float(done + 1) / count);
+            page = page == last ? first : page + 1;
         }
+        if (!stopping && !*req.cancelled) publish(1.0f);
     }
+    fz_drop_context(ctx);
 }
 
 PdfRenderer::~PdfRenderer() {
@@ -697,10 +639,6 @@ bool operator==(const RenderRequest& lhs, const RenderRequest& rhs) {
 }
 
 
-bool PdfRenderer::is_search_busy() {
-    return pending_search_request.has_value() || search_is_busy;
-
-}
 bool PdfRenderer::is_busy() {
     for (int i = 0; i < num_threads; i++) {
         if (thread_busy_status[i]) {

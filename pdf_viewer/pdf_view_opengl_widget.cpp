@@ -807,6 +807,9 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 }
 
 void PdfViewOpenGLWidget::cancel_search() {
+    if (search_cancelled) search_cancelled->store(true);
+    search_cancelled.reset();
+    percent_done = 0;
     search_results.clear();
     current_search_result_index = -1;
     is_searching = false;
@@ -836,9 +839,7 @@ void PdfViewOpenGLWidget::set_highlight_links(bool should_highlight, bool should
 }
 
 int PdfViewOpenGLWidget::get_num_search_results() {
-    search_results_mutex.lock();
     int num = search_results.size();
-    search_results_mutex.unlock();
     return num;
 }
 
@@ -859,28 +860,22 @@ bool PdfViewOpenGLWidget::valid_document() {
 std::optional<SearchResult> PdfViewOpenGLWidget::get_current_search_result() {
     if (!valid_document()) return {};
     if (current_search_result_index == -1) return {};
-    search_results_mutex.lock();
     if (search_results.size() == 0) {
-        search_results_mutex.unlock();
         return {};
     }
     SearchResult res = search_results[current_search_result_index];
-    search_results_mutex.unlock();
     return res;
 }
 
 std::optional<SearchResult> PdfViewOpenGLWidget::set_search_result_offset(int offset) {
     if (!valid_document()) return {};
-    search_results_mutex.lock();
     if (search_results.size() == 0) {
-        search_results_mutex.unlock();
         return {};
     }
     int target_index = mod(current_search_result_index + offset, search_results.size());
     current_search_result_index = target_index;
 
     SearchResult res = search_results[target_index];
-    search_results_mutex.unlock();
     return res;
 
 }
@@ -1565,7 +1560,6 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
 
     glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
 
-    search_results_mutex.lock();
     if (search_results.size() > 0) {
 
         int index = current_search_result_index;
@@ -1602,7 +1596,6 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
             render_highlight_document(shared_gl_objects.highlight_program, DocumentRect { rect, current_search_result.page });
         }
     }
-    search_results_mutex.unlock();
 
     glUseProgram(shared_gl_objects.highlight_program);
 
@@ -1987,68 +1980,46 @@ bool PdfViewOpenGLWidget::get_is_searching(float* prog) {
         return false;
     }
 
-    search_results_mutex.lock();
     if (is_searching) {
         if (prog) {
             *prog = percent_done;
         }
     }
-    search_results_mutex.unlock();
     return true;
 }
 
 void PdfViewOpenGLWidget::search_text(const std::wstring& text, SearchCaseSensitivity case_sensitive, bool regex, std::optional<std::pair<int, int>> range) {
-
-    if (!document_view) return;
-
-    search_results_mutex.lock();
-    search_results.clear();
-    current_search_result_index = -1;
-    search_results_mutex.unlock();
-
-    int min_page = -1;
-    int max_page = 2147483647;
-    if (range.has_value()) {
-        min_page = range.value().first;
-        max_page = range.value().second;
+    cancel_search();
+    if (!document_view || !document_view->get_document() || text.empty()) return;
+    auto* document = document_view->get_document();
+    int current = document_view->get_center_page_number();
+    is_search_cancelled = false;
+    if (document->is_super_fast_index_ready()) {
+        int first = range ? range->first : 0;
+        int last = range ? range->second : INT_MAX;
+        search_results = regex ? document->search_regex(text, case_sensitive, current, first, last)
+                               : document->search_text(text, case_sensitive, current, first, last);
+        percent_done = 1.0f;
+        return;
     }
 
-    if (document_view->get_document()->is_super_fast_index_ready()) {
-        if (!text.empty()) {
-            int current_page = document_view->get_center_page_number();
-            std::vector<SearchResult> results;
-            if (regex) {
-                results = document_view->get_document()->search_regex(text, case_sensitive, current_page, min_page, max_page);
-            }
-            else {
-                results = document_view->get_document()->search_text(text, case_sensitive, current_page, min_page, max_page);
-            }
-            search_results = std::move(results);
-            is_searching = false;
-            is_search_cancelled = false;
-            percent_done = 1.0f;
-        }
-    }
-    else {
-
-        is_searching = true;
-        is_search_cancelled = false;
-
-        int current_page = document_view->get_center_page_number();
-        if (current_page >= 0) {
-            pdf_renderer->add_request(
-                document_view->get_document()->get_path(),
-                current_page,
-                text,
-                regex,
-                &search_results,
-                &percent_done,
-                &is_searching,
-                &search_results_mutex,
-                range);
-
-        }
-    }
+    is_searching = true;
+    search_cancelled = std::make_shared<std::atomic_bool>(false);
+    SearchRequest request;
+    request.path = document->get_path();
+    request.start_page = current;
+    request.search_term = text;
+    request.is_regex = regex;
+    request.range = range;
+    request.sensitivity = case_sensitive;
+    request.cancelled = search_cancelled;
+    request.deliver = [this](std::vector<SearchResult> hits, float progress) {
+        search_results.insert(search_results.end(), std::make_move_iterator(hits.begin()),
+            std::make_move_iterator(hits.end()));
+        percent_done = progress;
+        is_searching = progress < 1.0f;
+    };
+    pdf_renderer->add_search_request(std::move(request));
 }
 
 void PdfViewOpenGLWidget::set_dark_mode(bool mode) {
@@ -2070,10 +2041,12 @@ void PdfViewOpenGLWidget::set_synctex_highlights(std::vector<DocumentRect> highl
 }
 
 void PdfViewOpenGLWidget::on_document_view_reset() {
+    cancel_search();
     this->synctex_highlights.clear();
 }
 
 PdfViewOpenGLWidget::~PdfViewOpenGLWidget() {
+    cancel_search();
     if (is_opengl_initialized) {
         //glDeleteVertexArrays(1, &vertex_array_object);
     }
