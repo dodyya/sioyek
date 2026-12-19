@@ -1,4 +1,5 @@
 #include "pdf_renderer.h"
+#include <cmath>
 #include "utils.h"
 #include <qdatetime.h>
 
@@ -137,7 +138,7 @@ void PdfRenderer::add_request(std::wstring document_path,
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, float preview_zoom) {
     //fz_document* doc = get_document_with_path(path);
     if (path.size() > 0) {
         RenderRequest req;
@@ -207,6 +208,18 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         }
         cached_response_mutex.unlock();
         if (result == 0) {
+            if (preview_zoom > 0) {
+                GLuint cached = try_closest_rendered_page(path, page, should_render_annotations,
+                    index, num_h_slices, num_v_slices, zoom_level, display_scale, page_width, page_height);
+                if (cached) return cached;
+                GLuint preview = find_rendered_page(path, page, should_render_annotations, index,
+                    num_h_slices, num_v_slices, preview_zoom, display_scale, page_width, page_height);
+                if (preview) {
+                    if (page_width) *page_width = int(*page_width * zoom_level / preview_zoom);
+                    if (page_height) *page_height = int(*page_height * zoom_level / preview_zoom);
+                }
+                return preview;
+            }
             if (TOUCH_MODE) {
                 if (!no_rerender) {
                     add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices);
@@ -243,8 +256,9 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
     float min_diff = 10000.0f;
     GLuint best_texture = 0;
 
-    for (const auto& cached_resp : cached_responses) {
-        if (cached_resp.pending) continue;
+    RenderResponse* best = nullptr;
+    for (auto& cached_resp : cached_responses) {
+        if (cached_resp.pending || cached_resp.invalid) continue;
         if ((cached_resp.request.slice_index == index) &&
             (cached_resp.request.num_h_slices == num_h_slices) &&
             (cached_resp.request.num_v_slices == num_v_slices) &&
@@ -253,15 +267,17 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
             (cached_resp.request.should_render_annotations == should_render_annotations) &&
             (cached_resp.request.page == page) &&
             (cached_resp.texture != 0)) {
-            float diff = cached_resp.request.zoom_level - zoom_level;
+            float diff = std::abs(cached_resp.request.zoom_level - zoom_level);
             if (diff <= min_diff) {
                 min_diff = diff;
+                best = &cached_resp;
                 best_texture = cached_resp.texture;
                 if (page_width) *page_width = static_cast<int>(cached_resp.width * zoom_level / cached_resp.request.zoom_level);
                 if (page_height) *page_height = static_cast<int>(cached_resp.height * zoom_level / cached_resp.request.zoom_level);
             }
         }
     }
+    if (best) best->last_access_time = QDateTime::currentMSecsSinceEpoch();
     cached_response_mutex.unlock();
     return best_texture;
 }

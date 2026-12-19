@@ -762,6 +762,18 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
     config_manager(config_manager),
     is_helper(is_helper)
 {
+    zoom_settle.setSingleShot(true);
+    zoom_settle.setTimerType(Qt::PreciseTimer);
+    zoom_settle.setInterval(85);
+    connect(&zoom_settle, &QTimer::timeout, this, [this] {
+        zoom_refresh.start();
+        update();
+    });
+    // Show sharp text as soon as the worker finishes instead of waiting
+    // for the normal 200 ms validation tick. No polling or idle repaints.
+    connect(pdf_renderer, &PdfRenderer::render_advance, this, [this] {
+        if (zoom_refresh.isValid() && zoom_refresh.elapsed() < 350) update();
+    }, Qt::QueuedConnection);
     creation_time = QDateTime::currentDateTime();
 
     QSurfaceFormat format;
@@ -1058,11 +1070,26 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         full_window_rect.y0 = -1.5f;
         full_window_rect.y1 = 1.5f;
 
-        // don't render invisible slices
-        if (is_sliced && (!rects_intersect(slice_window_rect, full_window_rect))) {
+        // The layout includes adjacent pages as a scroll buffer. Avoid
+        // allocating offscreen full-page bitmaps at high magnification.
+        const bool large_page = !in_overview && !is_sliced &&
+            std::max(page_width, page_height) * zoom_level * devicePixelRatioF() > 2400;
+        if (large_page) {
+            full_window_rect.y0 = -1.025f;
+            full_window_rect.y1 = 1.025f;
+        }
+        if ((is_sliced || large_page || (!in_overview && zoom_settle.isActive())) &&
+            !rects_intersect(slice_window_rect, full_window_rect)) {
             continue;
         }
 
+        // If a new page enters the viewport during a gesture, give it a
+        // single, bounded preview size independent of the gesture scale.
+        float preview_zoom = 0;
+        if (!in_overview && zoom_settle.isActive()) {
+            const float longest = std::max(slice_document_width / nh, slice_document_height / nv);
+            preview_zoom = 1280.f / (std::max(1.f, longest) * devicePixelRatioF());
+        }
         GLuint texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
             page_number,
             doc(in_overview)->should_render_pdf_annotations(),
@@ -1072,7 +1099,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             zoom_level,
             devicePixelRatioF(),
             &rendered_width,
-            &rendered_height);
+            &rendered_height, preview_zoom);
 
         if (is_helper && !texture){
             is_helper_waiting_for_render = true;
@@ -1390,6 +1417,18 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
         return;
     }
 
+    // Change the onscreen geometry immediately. Defer PDF rasterization
+    // until motion stops, regardless of pinch, wheel or keyboard input.
+    const float view_zoom = document_view->get_zoom_level();
+    if (zoom_document != doc()) {
+        zoom_document = doc();
+        zoom_refresh.invalidate();
+        zoom_settle.stop();
+    } else if (last_view_zoom != view_zoom) {
+        zoom_refresh.invalidate();
+        zoom_settle.start();
+    }
+    last_view_zoom = view_zoom;
     std::vector<int> visible_pages;
     document_view->get_visible_pages(document_view->get_view_height(), visible_pages);
 
@@ -1399,7 +1438,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
 
     if (document_view->is_presentation_mode()) {
         int presentation_page_number = document_view->get_presentation_page_number().value();
-        if (PRERENDER_NEXT_PAGE) {
+        if (PRERENDER_NEXT_PAGE && !zoom_settle.isActive()) {
             // request the next page so it is scheduled for rendering in the background thread
 
             for (int i = 0; i < NUM_PRERENDERED_NEXT_SLIDES; i++) {
@@ -1463,24 +1502,25 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                 //}
             }
         }
-        // prerender pages
-        if (visible_pages.size() > 0) {
+        // The visible page was already requested above. Never enqueue a
+        // second, single-tile copy of the same full-page raster.
+        if (!visible_pages.empty() && !zoom_settle.isActive() && PRERENDERED_PAGE_COUNT > 0) {
             int num_pages = document_view->get_document()->num_pages();
             int max_page = visible_pages[visible_pages.size() - 1];
-            for (int i = 0; i < (PRERENDERED_PAGE_COUNT + 1); i++) {
+            for (int i = 1; i <= PRERENDERED_PAGE_COUNT; ++i) {
                 if (max_page + i < num_pages) {
                     float page_width = document_view->get_document()->get_page_width(max_page + i);
                     float page_height = document_view->get_document()->get_page_height(max_page + i);
                     PagelessDocumentRect page_rect({ 0, 0, page_width, page_height });
                     int nh, nv;
-                    num_slices_for_page_rect(page_rect, &nh, &nv);
+                    const bool sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
 
                     for (int k = 0; k < nh * nv; k++) {
                         pdf_renderer->find_rendered_page(
                             document_view->get_document()->get_path(),
                             max_page + i,
                             document_view->get_document()->should_render_pdf_annotations(),
-                            k,
+                            sliced ? k : -1,
                             nh,
                             nv,
                             document_view->get_zoom_level(),

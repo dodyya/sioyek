@@ -100,6 +100,7 @@ extern "C" {
 }
 
 #ifdef Q_OS_MACOS
+#include "book_flight.h"
 extern "C" void changeTitlebarColor(WId, double, double, double, double);
 extern "C" void hideWindowTitleBar(WId);
 #endif
@@ -919,6 +920,9 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 {
     //main_widget->quickWindow()->setGraphicsApi(QSGRendererInterface::OpenGL);
     //quickWindow()->setGraphicsApi(QSGRendererInterface::OpenGL);
+#ifdef Q_OS_MACOS
+    BookFlight::attach(this);
+#endif
     window_id = next_window_id;
     next_window_id++;
 
@@ -1861,8 +1865,9 @@ void MainWidget::validate_render() {
             helper_document_view()->set_null_document();
         }
     }
+    // The GL child schedules its own paint. Invalidating the entire Qt
+    // backing store here also repaints the window behind every zoom step.
     validate_ui();
-    update();
     if (opengl_widget != nullptr) {
         opengl_widget->update();
     }
@@ -4850,6 +4855,9 @@ std::wstring MainWidget::get_window_configuration_string() {
 }
 
 void MainWidget::handle_close_event() {
+#ifdef Q_OS_MACOS
+    BookFlight::depart(this);
+#endif
     save_auto_config();
 #ifndef SIOYEK_ANDROID
     persist(true);

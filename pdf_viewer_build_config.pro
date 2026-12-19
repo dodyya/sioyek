@@ -214,9 +214,12 @@ mac {
     LIBS += -ldl -L$$PWD/mupdf/build/release -lmupdf -lmupdf-third -lmupdf-threads -lz
     CONFIG+=sdk_no_version_check
     QMAKE_MACOSX_DEPLOYMENT_TARGET = 15
-    ICON = pdf_viewer\icon2.ico
+    ICON = pdf_viewer/Book.icns
     QMAKE_INFO_PLIST = resources/Info.plist
-    LIBS += -framework AppKit
+    LIBS += -framework AppKit -framework QuartzCore -framework ApplicationServices
+    SOURCES += pdf_viewer/book_art.cpp
+    HEADERS += pdf_viewer/book_flight.h
+    OBJECTIVE_SOURCES += pdf_viewer/book_flight.mm
     OBJECTIVE_SOURCES += pdf_viewer/macos_specific.mm
 }
 
